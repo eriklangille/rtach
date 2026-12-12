@@ -102,12 +102,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, sub: []const u8, args: []const 
         if (std.mem.indexOfAny(u8, path, "\r\n") != null) return fail("not a path: {s}", .{path});
         // A tab goes under the workspace of the pane that opened it, at the path if there
         // is one: `open;<port>;<pane>[;<path>]`
+        var pane_buf: [std.fs.max_path_bytes]u8 = undefined;
         const value = if (is_forward)
             std.fmt.allocPrint(allocator, "{d}", .{port})
         else if (path.len > 0)
-            std.fmt.allocPrint(allocator, "{d};{s};{s}", .{ port, paneId(), path })
+            std.fmt.allocPrint(allocator, "{d};{s};{s}", .{ port, paneId(io, &pane_buf), path })
         else
-            std.fmt.allocPrint(allocator, "{d};{s}", .{ port, paneId() });
+            std.fmt.allocPrint(allocator, "{d};{s}", .{ port, paneId(io, &pane_buf) });
         const line = value catch return fail("out of memory", .{});
         defer allocator.free(line);
         const code = sendLines(io, &.{.{ if (is_forward) "forward" else "open", line }}, appTarget(io, &pointer_buf));
@@ -396,7 +397,8 @@ fn show(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
     if (inbox_dir) |dir| inbox.prune(io, dir, now_ms);
 
     // The pane that sent it, so the app shows it in that pane's window
-    const pane = paneId();
+    var pane_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pane = paneId(io, &pane_buf);
 
     var lines: std.ArrayList([2][]const u8) = .empty;
     defer {
@@ -412,8 +414,9 @@ fn show(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
             break :blk true;
         } else false;
         if (in_inbox) queued += 1;
-        // Without an entry, send the plain path: there's nothing for the app to delete
-        const value = if (in_inbox)
+        // Without an entry (a sandbox may not let us write one) the app has nothing to
+        // delete, so the plain path will do, unless there's a pane to name
+        const value = if (in_inbox or pane.len > 0)
             std.fmt.allocPrint(allocator, "{s};{s};{s}", .{ id, pane, path })
         else
             allocator.dupe(u8, path);
@@ -443,7 +446,8 @@ fn reviewCommand(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const pane = paneId();
+    var pane_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pane = paneId(io, &pane_buf);
     const made = review.make(arena, io, args, pane) orelse return 1;
     const plural = if (made.files == 1) "" else "s";
 
@@ -459,12 +463,24 @@ fn reviewCommand(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     return review.wait(arena, io, made);
 }
 
-/// This session's ID (`$RTACH_SESSION_ID`), or empty outside rtach or if it isn't one
-/// that fits in a command
-fn paneId() []const u8 {
-    const id = sys.getenv("RTACH_SESSION_ID") orelse return "";
+/// The pane this command runs for: the one showing the Codex thread that ran it, else
+/// this session (`$RTACH_SESSION_ID`). Empty outside rtach, or if the ID doesn't fit in
+/// a command.
+fn paneId(io: std.Io, buf: []u8) []const u8 {
+    const id = codexPane(io, buf) orelse sys.getenv("RTACH_SESSION_ID") orelse return "";
     if (id.len > 64 or std.mem.indexOfAny(u8, id, ";\n\t") != null) return "";
     return id;
+}
+
+/// A shared Codex server runs commands with no session of their own, or its first
+/// client's, so go by the thread it names. Null when the environment is right as it is;
+/// empty when it names a pane that shows another thread.
+fn codexPane(io: std.Io, buf: []u8) ?[]const u8 {
+    const thread = sys.getenv("CODEX_THREAD_ID") orelse return null;
+    if (thread.len != 36 or pane_state.codexThread(thread).len != 36) return null;
+    if (codexPipe(io, thread, buf)) |fifo| return sessionId(fifo);
+    const inherited = envTarget() orelse return null;
+    return if (hasCodexTitle(io, inherited.fifo)) "" else null;
 }
 
 // MARK: Target

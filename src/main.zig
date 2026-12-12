@@ -239,7 +239,11 @@ pub const Protocol = @import("protocol.zig");
 ///          interpreter ("bash" for /bin/sh), from the interpreter's argv[1].
 /// 2.42.0 - Codex pane state, approval and completion notices via Codex hooks.
 /// 2.43.0 - Match shared Codex daemon hooks to the thread in each terminal title.
-pub const version = "2.43.0";
+/// 2.43.1 - `clauntty show`, `tab` and `review` run by Codex name the pane showing its
+///          thread ($CODEX_THREAD_ID); a shared daemon's commands named none, so images
+///          went to the session the app had open. `show` names the pane without an inbox
+///          entry too (Codex's sandbox may not let it write one).
+pub const version = "2.43.1";
 
 /// `-a`'s exit code when the session doesn't exist (it ended)
 pub const no_session_exit: u8 = 3;

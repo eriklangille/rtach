@@ -154,6 +154,69 @@ describe("clauntty show", () => {
     expect(refused.stderr.toString()).toContain("not an image");
   });
 
+  describe("run by a shared Codex daemon", () => {
+    const thread = "01234567-89ab-7cde-8123-123456789abc";
+    const other = "01234567-89ab-7cde-8123-678901234567";
+
+    /** A pane with a stand-in Codex in front, its title naming the thread */
+    async function codexPane(thread: string) {
+      const built = spawnSync(["cc", "-x", "c", "-o", join(home, "codex"), "-"], {
+        stdin: Buffer.from(String.raw`#include <stdio.h>
+          int main(int c, char **v) { printf("\033]0;%.29s... | Title\007", v[1]); fflush(stdout); getchar(); }`),
+      });
+      expect(built.exitCode).toBe(0);
+      const client = await session();
+      client.stdin.write(`~/codex ${thread}\n`);
+      const state = () => existsSync(`${sock}.state`) ? JSON.parse(readFileSync(`${sock}.state`, "utf8")) : {};
+      for (let i = 0; i < 50 && !(state().fg === "codex" && state().title?.startsWith(thread.slice(0, 29))); i++) await Bun.sleep(100);
+      expect(state().fg).toBe("codex");
+      return client;
+    }
+    const run = (args: string[], extra: Record<string, string>) => {
+      const r = spawnSync([clauntty(), ...args], { env: { ...env(), ...extra } });
+      expect(r.stderr.toString()).toBe("");
+      expect(r.exitCode).toBe(0);
+    };
+
+    test("no session in its environment: the pane showing the thread", async () => {
+      const log = await app();
+      await codexPane(thread);
+      run(["show", image], { CODEX_THREAD_ID: thread });
+      run(["tab", "8000"], { CODEX_THREAD_ID: thread });
+      const got = await lines(log, 2);
+      expect(got.find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${image}$`));
+      expect(got).toContain(`open;8000;${id}`);
+      expect(inbox()).toEqual([`${image}\n${id}`]);
+    }, 15000);
+
+    test("its first client's session: not used for another thread", async () => {
+      const log = await app();
+      await codexPane(thread);
+      const first = { RTACH_SESSION_ID: id, RTACH_CMD_PIPE: `${sock}.cmd` };
+      run(["show", image], { ...first, CODEX_THREAD_ID: other });
+      expect(inbox()).toEqual([image]);
+      // A stale session gives way to the thread's
+      run(["tab", "8000"], { RTACH_SESSION_ID: "gone", RTACH_CMD_PIPE: join(home, "gone.cmd"), CODEX_THREAD_ID: thread });
+      expect((await lines(log, 2)).at(-1)).toBe(`open;8000;${id}`);
+    }, 15000);
+
+    test("an inbox the sandbox won't let it write: still names the pane", async () => {
+      const log = await app();
+      writeFileSync(join(home, ".clauntty/inbox"), "not a directory");
+      await codexPane(thread);
+      run(["show", image], { CODEX_THREAD_ID: thread });
+      expect((await lines(log, 1)).find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${image}$`));
+    }, 15000);
+
+    test("a pane it opens is not its own", async () => {
+      spawnSync([RTACH_BIN, "-n", sock, "/bin/sh"], { cwd: home, env: { ...env(), CODEX_THREAD_ID: thread } });
+      const client = trackProcess(spawn([RTACH_BIN, "-a", sock, "-E"], { env: env(), stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
+      await waitForOutput(client, "$ ", 3000);
+      client.stdin.write('echo "thread=[$CODEX_THREAD_ID]"\n');
+      expect(await waitForOutput(client, /thread=\[[^$]/, 3000)).toContain("thread=[]");
+    });
+  });
+
   test("nowhere to send it: queued in the inbox", () => {
     const r = spawnSync([clauntty(), "show", image], { env: env() });
     expect(r.stdout.toString()).toContain("Queued 1 image");

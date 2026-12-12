@@ -834,6 +834,8 @@ pub const Master = struct {
             // A new shell gets the integration even when whoever started the session
             // had it (`rtach ws split` run in another pane)
             _ = unsetenv("CLAUNTTY_SHELL_INTEGRATION");
+            // Nor is it the Codex thread that started it: `clauntty show` goes by this
+            _ = unsetenv("CODEX_THREAD_ID");
             // The session is a terminal even when whoever started it had none (`rtach ws`
             // run over a plain SSH command): zsh with no TERM edits lines like a dumb
             // terminal, and with no locale it mangles UTF-8
