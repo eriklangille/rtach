@@ -481,7 +481,7 @@ pub const Master = struct {
     last_title_write_ns: i128 = 0,
     // OSC parsing state (for sequences spanning multiple reads)
     osc_state: OscParseState = .none,
-    osc_buf: [256]u8 = undefined,
+    osc_buf: [std.math.maxInt(u8)]u8 = undefined,
     osc_buf_len: u8 = 0,
     // Heartbeat counter for diagnostic logging
     heartbeat_counter: u32 = 0,
@@ -1440,6 +1440,8 @@ pub const Master = struct {
                     const line = self.cmd_line_buf[0..self.cmd_line_len];
                     if (std.mem.startsWith(u8, line, "state;")) {
                         self.handleAgentState(line["state;".len..]);
+                    } else if (std.mem.startsWith(u8, line, "codex;")) {
+                        self.handleCodex(line["codex;".len..]);
                     } else if (std.mem.startsWith(u8, line, "task;")) {
                         // Goes out with the state line after it
                         if (self.pane.setTask(line["task;".len..])) self.pane_dirty = true;
@@ -2603,6 +2605,15 @@ pub const Master = struct {
     /// Complete title parsing - copy to terminal_title and mark dirty
     fn finishTitle(self: *Master) void {
         if (self.osc_buf_len > 0) {
+            const old = pane_state.codexThread(self.terminal_title[0..self.terminal_title_len]);
+            const next = pane_state.codexThread(self.osc_buf[0..self.osc_buf_len]);
+            const switched = !std.mem.eql(u8, old, next);
+            if (switched) {
+                self.pane_dirty = true;
+                if (old.len != 0 and self.pane.agent == .codex) {
+                    _ = self.pane.applyAgentHook(.codex, "end", "", 0);
+                }
+            }
             @memcpy(self.terminal_title[0..self.osc_buf_len], self.osc_buf[0..self.osc_buf_len]);
             // Cut at the buffer's end, or sent broken: the .title file and JSON need text
             _ = pane_state.fixUtf8(self.terminal_title[0..self.osc_buf_len]);
@@ -2610,7 +2621,27 @@ pub const Master = struct {
             self.title_dirty = true;
             log.debug("title set: \"{s}\"", .{self.terminal_title[0..self.terminal_title_len]});
             if (self.pane.applyTitle(self.terminal_title[0..self.terminal_title_len])) self.pane_dirty = true;
+            if (switched and next.len > 0) {
+                // Publish the binding before the first prompt, even if the periodic
+                // foreground probe hasn't seen Codex start yet.
+                self.last_pane_probe_ns = self.nowNs() - PANE_PROBE_INTERVAL_NS;
+                self.probePane();
+            }
         }
+    }
+
+    fn handleCodex(self: *Master, args: []const u8) void {
+        var parts = std.mem.splitScalar(u8, args, ';');
+        const thread = parts.next() orelse return;
+        const status = parts.next() orelse return;
+        const title = self.terminal_title[0..self.terminal_title_len];
+        if (!std.mem.eql(u8, self.pane.fgName(), "codex") or !pane_state.matchesCodexThread(title, thread)) return;
+        const task = parts.rest();
+        if (task.len > 0 and self.pane.setTask(task)) self.pane_dirty = true;
+        const note = if (std.mem.eql(u8, status, "blocked")) "Codex needs approval" else "";
+        const now_ms: i64 = @intCast(@divFloor(sys.realtimeNs(), std.time.ns_per_ms));
+        if (self.pane.applyAgentHook(.codex, status, note, now_ms)) self.pane_dirty = true;
+        self.flushPaneState();
     }
 
     /// `state;<status>[:<agent>];<note>` from an agent hook (`clauntty agent-state`); no
@@ -2643,7 +2674,12 @@ pub const Master = struct {
             var name: [64]u8 = undefined;
             var cwd: [1024]u8 = undefined;
             if (pane_state.probe(self.pty_master, &name, &cwd)) |fg| {
-                if (self.pane.setForeground(fg.name, fg.cwd)) self.pane_dirty = true;
+                if (self.pane.setForeground(fg.name, fg.cwd)) {
+                    self.pane_dirty = true;
+                    if (std.mem.eql(u8, fg.name, "codex")) {
+                        _ = self.pane.applyTitle(self.terminal_title[0..self.terminal_title_len]);
+                    }
+                }
             }
         }
         self.flushPaneState();

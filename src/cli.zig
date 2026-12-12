@@ -128,7 +128,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, sub: []const u8, args: []const 
 /// Leave each image in the inbox, then send `image;<id>;<path>` to the session. With
 /// every image in the inbox, no reachable session isn't an error: the app picks them
 /// up when it connects.
-/// `clauntty agent-state [--agent antigravity] working|blocked|done|idle|end`, run by an
+/// `clauntty agent-state [--agent codex|antigravity] working|blocked|done|idle|end`, run by an
 /// agent's hooks (Claude Code's: see RtachDeployer.deployClaudeHook; Antigravity's,
 /// `agy`: deployAntigravityHooks). Tells this session's master, which shows it in the
 /// app; a hook's JSON on stdin can carry a "message", kept as the note. Quiet and always
@@ -162,9 +162,22 @@ fn agentState(allocator: std.mem.Allocator, io: std.Io, args_in: []const []const
             len += n;
         }
         input = buf[0..len];
+        // PostToolUse can include a large tool result. Finish reading it so
+        // Codex can write the whole event even though we only need the state.
+        if (agent == .codex and len == buf.len) {
+            var discard: [4096]u8 = undefined;
+            while ((sys.read(posix.STDIN_FILENO, &discard) catch 0) != 0) {}
+        }
     }
     if (agent == .antigravity) antigravityOutput(allocator, io, state, input);
-    const target = envTarget() orelse return 0;
+    const inherited = envTarget();
+    // A shared server may have no pipe, or a pipe inherited from its first
+    // client. Never deliver another thread's task to that client.
+    if (agent == .codex and (inherited == null or hasCodexTitle(io, inherited.?.fifo))) {
+        routeCodex(allocator, io, state, input);
+        return 0;
+    }
+    const target = inherited orelse return 0;
 
     var note: []const u8 = "";
     // UserPromptSubmit's prompt: the agent's task, for the app's title
@@ -176,6 +189,12 @@ fn agentState(allocator: std.mem.Allocator, io: std.Io, args_in: []const []const
             note = hookField(allocator, input, "message") orelse "";
             prompt = hookField(allocator, input, "prompt");
             session_id = hookField(allocator, input, "session_id");
+        },
+        .codex => {
+            // UserPromptSubmit carries the task. A Codex session_id must never be
+            // passed to the app's Claude chat launcher.
+            if (eql(state, "working")) prompt = hookField(allocator, input, "prompt");
+            if (eql(state, "blocked")) note = "Codex needs approval";
         },
         .antigravity => {
             if (eql(state, "title")) {
@@ -244,6 +263,84 @@ fn antigravityOutput(allocator: std.mem.Allocator, io: std.Io, state: []const u8
     else
         "{}\n";
     writeAllFd(io, posix.STDOUT_FILENO, out) catch {};
+}
+
+// Read just the top-level session_id. A large tool result can extend beyond
+// the retained part of stdin; it mustn't hide the preceding session_id.
+fn codexSession(allocator: std.mem.Allocator, input: []const u8) ?[]const u8 {
+    var scan = std.json.Scanner.initCompleteInput(allocator, input);
+    defer scan.deinit();
+    if ((scan.next() catch return null) != .object_begin) return null;
+    while (true) {
+        const key = scan.next() catch return null;
+        if (key != .string) return null;
+        if (eql(key.string, "session_id")) {
+            const id = scan.next() catch return null;
+            if (id != .string or id.string.len != 36 or pane_state.codexThread(id.string).len != 36) return null;
+            return id.string;
+        }
+        scan.skipValue() catch return null;
+    }
+}
+
+const CodexSnapshot = struct { fg: []const u8, title: []const u8 };
+
+fn hasCodexTitle(io: std.Io, fifo: []const u8) bool {
+    if (!std.mem.endsWith(u8, fifo, ".cmd")) return false;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}.state", .{fifo[0 .. fifo.len - 4]}) catch return false;
+    var buf: [2048]u8 = undefined;
+    const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch return false;
+    const snapshot = std.json.parseFromSlice(CodexSnapshot, std.heap.page_allocator, data, .{ .ignore_unknown_fields = true }) catch return false;
+    defer snapshot.deinit();
+    return pane_state.codexThread(snapshot.value.title).len > 0;
+}
+
+// Resolve a thread only when exactly one foreground Codex pane names it.
+// The master checks the ID again, in case /resume raced the FIFO write.
+fn codexPipe(io: std.Io, thread: []const u8, out: []u8) ?[]const u8 {
+    const home = sys.getenv("HOME") orelse return null;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/.clauntty/sessions", .{home}) catch return null;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var found: ?[]const u8 = null;
+    while (it.next(io) catch return null) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".state")) continue;
+        var buf: [2048]u8 = undefined;
+        const data = dir.readFile(io, entry.name, &buf) catch continue;
+        if (std.mem.indexOf(u8, data, thread[0..29]) == null) continue;
+        const snapshot = std.json.parseFromSlice(CodexSnapshot, std.heap.page_allocator, data, .{ .ignore_unknown_fields = true }) catch continue;
+        defer snapshot.deinit();
+        if (!eql(snapshot.value.fg, "codex") or !pane_state.matchesCodexThread(snapshot.value.title, thread)) continue;
+        if (found != null) return null;
+        found = std.fmt.bufPrint(out, "{s}/{s}.cmd", .{ path, entry.name[0 .. entry.name.len - ".state".len] }) catch return null;
+    }
+    return found;
+}
+
+fn routeCodex(allocator: std.mem.Allocator, io: std.Io, state: []const u8, input: []const u8) void {
+    const thread = codexSession(allocator, input) orelse return;
+    const prompt = if (eql(state, "working")) hookField(allocator, input, "prompt") else null;
+    var task_buf: [pane_state.task_max]u8 = undefined;
+    const task = if (prompt) |p| pane_state.taskFromPrompt(p, &task_buf) else "";
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    // A prompt on the command line can arrive before the TUI's first title.
+    var retries: usize = if (prompt != null) 10 else 0;
+    const fifo = while (true) {
+        if (codexPipe(io, thread, &path)) |fifo| break fifo;
+        if (retries == 0) return;
+        retries -= 1;
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
+    };
+    const stat = std.Io.Dir.cwd().statFile(io, fifo, .{ .follow_symlinks = false }) catch return;
+    if (stat.kind != .named_pipe) return;
+    const fd = openFifo(fifo) catch return;
+    defer sys.close(fd);
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "codex;{s};{s};{s}\n", .{ thread, state, task }) catch return;
+    writeAllFd(io, fd, line) catch {};
 }
 
 /// A bool field of a hook's JSON input, nil if it isn't there

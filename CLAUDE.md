@@ -78,6 +78,27 @@ A client that attaches with ATTACH_FLAG_READY (the app's proxy, `rtach --proxy -
 
 ### Pane state (`src/pane_state.zig`)
 
+Codex (2.42.0) uses `clauntty agent-state --agent codex STATE` from
+`~/.codex/hooks.json`. Review the commands in Codex with `/hooks`. PermissionRequest
+blocks, PostToolUse unblocks, Stop finishes, Interrupt returns to idle and SessionEnd
+clears the pane. The spinner alone only indicates work. Its glyphs overlap Claude's,
+so check the foreground process. Codex session ids do not belong in Claude chat.
+
+For a shared Codex daemon (rtach 2.43.0), set this in the existing `[tui]` section
+of `~/.codex/config.toml` on the host, then start a normal Codex terminal:
+
+```toml
+terminal_title = ["spinner", "thread-id", "thread-title", "project"]
+```
+
+The setting affects all Codex terminal titles on that host. Keep thread-id first
+after the optional spinner. Codex 0.177.1 shows the first 29 UUID characters and
+three dots. Without a pane pipe, the hook matches session_id to exactly one
+foreground Codex title in the session snapshots. The master rechecks the title
+before applying `codex;<thread>;<status>;<task>` so a late hook cannot update
+a different conversation after /resume. There is no active-pane or cwd fallback.
+The direct pipe still works for older standalone clients without a thread title.
+
 The master probes the terminal's foreground process every second (`tcgetpgrp`, then libproc on macOS or `/proc` on Linux) for its name and directory. Agents: Claude Code and Antigravity's CLI (`agy`, 2.41.0; `Agent.antigravity`). Antigravity's hooks run `clauntty agent-state --agent antigravity STATE`, which sends `state;STATE:antigravity;…` (Claude's line has no agent, so older masters read it) and prints what agy reads back (`{"decision":"allow"}` for PreToolUse, which must decide; `{}` for the rest), in rtach or not. Its hooks (the app's `deployAntigravityHooks`): SessionStart idle, PreInvocation working (its `lastUserInput` is the task), PreToolUse on `ask_question` blocked, PostToolUse working, Stop done (working while `fullyIdle` is false: background commands still running). No hook fires for an approval: its title command does, on every state change (`agent-state --agent antigravity title`, printing "Antigravity" as the title): `tool_confirmation_pending` is blocked, `agent_state` "working" is `unblock` (working again, only if it was blocked). No hook fires when it ends either: the agent ends when anything but `agy` is in front (`setForeground`); its commands run in terminals of its own. Agy in a pane sees `SSH_TTY` (rtach sets it) and keeps its sign-in in a file rather than the keychain, so it may ask to sign in once there. Tests: `tests/pane-state.test.ts` (a stand-in `agy` built with cc). Claude's state comes from hooks: `clauntty agent-state working|blocked|done|idle|end` (Claude Code's hooks, deployed by the app) writes `state;<status>;<note>` to `$RTACH_CMD_PIPE`, which the master handles instead of forwarding; outside an rtach session the command does nothing. Without hooks, Claude Code's title counts (spinner: working, ✳: idle). The UserPromptSubmit hook's prompt becomes the pane's `task` (a `task;` line before the state line): its first line, without `[Image #n]`/`[Pasted text …]` placeholders, cut to 120 bytes; slash commands and Claude Code's own tagged messages (`<task-notification>` when a background task finishes) don't count, and SessionStart (`idle`) or `end` clears it. The app titles an agent pane with it when Claude's own title is just "Claude Code". Every hook's JSON has Claude Code's `session_id`, which the hook sends first as an `agent-session;` line: the state's `agent_session` (2.40.0; only an id's characters, as the app types it into `clauntty-chat --resume` to open the pane's Claude in its chat view), cleared by `end`. While the agent is done, the state has `done_at` (unix ms when it went to done; a repeated done keeps it, a live upgrade carries it), so the app can tell a finish the user has seen from a new one across its restarts. On a change the master writes `<socket>.state` (one JSON line) and, for sessions in `~/.clauntty/sessions`, sends `pane;<id>;<json>` to the app through `cli.notify`. `ws list --json` includes each pane's state, and `ws split` starts in the split pane's directory. Titles, notes, tasks and paths are made valid UTF-8 before they're stored or written as JSON (`fixUtf8`: a broken byte becomes `?`): Zig writes invalid UTF-8 as an array of numbers, and one such title made the app reject the host's whole `ws list`. Tests: `tests/pane-state.test.ts` (own HOME, a stand-in app pipe).
 
 ### Push notifications (`src/push.zig`)

@@ -98,6 +98,12 @@ pub const QueryFilter = struct {
                 }
             },
             .passthrough => {
+                if (self.kind != .csi and b == ESC) {
+                    // Keep the ESC until we know whether it starts another
+                    // sequence, even when the next byte is in another read.
+                    self.state = .passthrough_esc;
+                    return;
+                }
                 emit(out, n, b);
                 switch (self.kind) {
                     .csi => if (b >= 0x40 and b <= 0x7e) {
@@ -105,22 +111,16 @@ pub const QueryFilter = struct {
                     },
                     .osc, .dcs => if (b == BEL and self.kind == .osc) {
                         self.state = .ground;
-                    } else if (b == ESC) {
-                        self.state = .passthrough_esc;
                     },
                 }
             },
             .passthrough_esc => {
                 if (b == '\\') {
+                    emit(out, n, ESC);
                     emit(out, n, b);
                     self.state = .ground;
                 } else {
-                    // The ESC (already emitted) started a new sequence
-                    self.state = .esc;
-                    self.pending[0] = ESC;
-                    self.pending_len = 1;
-                    // The ESC was already emitted; drop it from pending so it isn't doubled
-                    n.* -= 1;
+                    self.start(ESC);
                     self.step(b, out, n);
                 }
             },
@@ -144,7 +144,8 @@ pub const QueryFilter = struct {
     }
 
     fn holdOrPassthrough(self: *QueryFilter, b: u8, out: []u8, n: *usize) void {
-        if (self.pending_len < max_pending) {
+        // Reserve the last byte for the terminator appended by finish's caller.
+        if (self.pending_len < max_pending - 1) {
             self.hold(b);
             return;
         }
@@ -379,6 +380,16 @@ test "handles sequences split across reads" {
         try out.appendSlice(testing.allocator, f.process(part, &buf));
     }
     try testing.expectEqualStrings("ab\x1b[31mcd", out.items);
+}
+
+test "a terminal title filling the pending buffer leaves room for BEL or ST" {
+    var buf: [256]u8 = undefined;
+    const title = "\x1b]0;" ++ "t" ** 60;
+    try testing.expectEqualStrings(title ++ "\x07", filterAll(title ++ "\x07", &buf));
+    try testing.expectEqualStrings(title ++ "\x1b\\", filterAll(title ++ "\x1b\\", &buf));
+    var f: QueryFilter = .{};
+    try testing.expectEqualStrings(title, f.process(title ++ "\x1b", &buf));
+    try testing.expectEqualStrings("ok", f.process("[6nok", &buf));
 }
 
 test "passes long strings through untouched" {

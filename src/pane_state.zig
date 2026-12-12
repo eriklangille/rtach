@@ -3,8 +3,8 @@
 //!
 //! The master probes the foreground process every second or so (`probe`). Agent state
 //! comes from the agent's hooks (`clauntty agent-state`, a `state;` line on the
-//! command pipe): Claude Code's, or Antigravity's (`agy`, its hooks and title command),
-//! with the terminal title as a fallback for Claude Code. Its task is the
+//! command pipe): Claude Code's, Codex's or Antigravity's (`agy`, its hooks and title command),
+//! with the terminal title as a fallback for Claude Code and Codex. Its task is the
 //! last prompt the user sent it (a `task;` line from the same hook). The master
 //! writes it all to `<socket>.state` as one JSON line and sends the same line to the
 //! app as `pane;<id>;<json>`.
@@ -16,6 +16,7 @@ const posix = std.posix;
 pub const Agent = enum {
     none,
     claude,
+    codex,
     /// Antigravity's CLI, `agy`: no hook says when it ends, so it ends when `agy` leaves the
     /// foreground
     antigravity,
@@ -25,6 +26,7 @@ pub const Agent = enum {
         return switch (self) {
             .none => "",
             .claude => "claude",
+            .codex => "codex",
             .antigravity => "agy",
         };
     }
@@ -33,6 +35,7 @@ pub const Agent = enum {
     pub fn label(self: Agent) []const u8 {
         return switch (self) {
             .none, .claude => "Claude",
+            .codex => "Codex",
             .antigravity => "Antigravity",
         };
     }
@@ -107,6 +110,7 @@ pub const PaneState = struct {
     /// Code's title (after its spinner or "✳"), else the task, else the agent's name
     pub fn agentLabel(self: *const PaneState, title: []const u8) []const u8 {
         const fallback = if (self.task_len > 0) self.taskText() else self.agent.label();
+        if (self.agent == .codex) return fallback;
         const view = std.unicode.Utf8View.init(title) catch return fallback;
         var it = view.iterator();
         const first = it.nextCodepoint() orelse return fallback;
@@ -127,6 +131,8 @@ pub const PaneState = struct {
         self.note_len = n;
         _ = self.setTask(task);
         self.from_hook = from_hook;
+        // Live upgrades from before 2.42 may carry a misidentified spinner.
+        if (!from_hook and self.agent == .claude and std.mem.eql(u8, fg, "codex")) self.agent = .codex;
         self.done_at = if (self.status == .done) done_at else 0;
         _ = self.setAgentSession(agent_session);
     }
@@ -152,9 +158,11 @@ pub const PaneState = struct {
         self.fg_len = fg_n;
         @memcpy(self.cwd[0..cwd_n], cwd[0..cwd_n]);
         self.cwd_len = cwd_n;
-        // Antigravity has no hook for its end: it ended when the shell (or anything but
-        // agy) is back in front. Its commands run in terminals of its own, not this one.
-        if (self.agent == .antigravity and !std.mem.eql(u8, self.fgName(), self.agent.program())) {
+        // A spinner can arrive before the first foreground probe. Codex and Claude
+        // use the same glyphs. Hooks take precedence once the user trusts them.
+        if (!self.from_hook and self.agent == .claude and std.mem.eql(u8, fg, "codex")) self.agent = .codex;
+        // Also clear Codex after a crash or an untrusted SessionEnd hook.
+        if ((self.agent == .antigravity or self.agent == .codex) and !std.mem.eql(u8, self.fgName(), self.agent.program())) {
             self.agent = .none;
             self.status = .none;
             self.from_hook = false;
@@ -189,6 +197,7 @@ pub const PaneState = struct {
             self.agent_session_len = 0;
         } else {
             const status = std.meta.stringToEnum(Status, status_name) orelse return false;
+            if (agent == .codex) self.agent_session_len = 0; // Only Claude sessions can resume in chat
             self.agent = agent;
             self.status = status;
             self.from_hook = true;
@@ -217,6 +226,8 @@ pub const PaneState = struct {
             .idle
         else if (startsWithSpinner(title))
             .working
+        else if (std.mem.eql(u8, self.fgName(), "codex") and codexThread(title).len > 0)
+            .idle
         else
             null;
         const s = status orelse {
@@ -226,8 +237,9 @@ pub const PaneState = struct {
             self.done_at = 0;
             return true;
         };
-        if (self.agent == .claude and self.status == s) return false;
-        self.agent = .claude;
+        const agent: Agent = if (std.mem.eql(u8, self.fgName(), "codex")) .codex else .claude;
+        if (self.agent == agent and self.status == s) return false;
+        self.agent = agent;
         self.status = s;
         self.done_at = 0;
         return true;
@@ -377,6 +389,38 @@ fn isAgentTag(rest: []const u8) bool {
         if (std.mem.startsWith(u8, rest, tag)) return true;
     }
     return false;
+}
+
+/// Codex's thread-id title item is a UUID, currently shortened to 29
+/// characters plus "...". Only accept the first field after the spinner.
+/// Never search the conversation name or prompt for something UUID-like.
+pub fn codexThread(title: []const u8) []const u8 {
+    const text = if (startsWithSpinner(title)) std.mem.trimStart(u8, title[3..], " ") else title;
+    var fields = std.mem.splitSequence(u8, text, " | ");
+    const first = fields.first();
+    const id = if (first.len == 32 and std.mem.endsWith(u8, first, "...")) first[0..29] else if (first.len == 36) first else return "";
+    for (id, 0..) |c, i| {
+        switch (i) {
+            8, 13, 18, 23 => if (c != '-') return "",
+            else => if (!std.ascii.isHex(c)) return "",
+        }
+    }
+    return id;
+}
+
+pub fn matchesCodexThread(title: []const u8, id: []const u8) bool {
+    const key = codexThread(title);
+    return key.len > 0 and id.len == 36 and codexThread(id).len == 36 and std.mem.startsWith(u8, id, key);
+}
+
+test "Codex thread title is a leading UUID or its displayed prefix" {
+    const id = "01234567-89ab-7cde-8123-123456789abc";
+    try testing.expect(matchesCodexThread("⠙ 01234567-89ab-7cde-8123-12345... | Fix tests | work", id));
+    try testing.expect(matchesCodexThread(id, id));
+    try testing.expect(!matchesCodexThread("another | " ++ id, id));
+    try testing.expect(!matchesCodexThread("01234567...", id));
+    try testing.expect(!matchesCodexThread("01234567-89ab-7cde-8123-12346...", id));
+    try testing.expect(!matchesCodexThread(id, id ++ ";bad"));
 }
 
 /// Braille spinner (U+2800 block) or the half circles Claude Code also uses
@@ -542,6 +586,26 @@ test "a version for a name is claude once the pane is known to run Claude" {
     try testing.expectEqualStrings("claude", s.fgName());
     _ = s.setForeground("node", "/tmp");
     try testing.expectEqualStrings("node", s.fgName());
+}
+
+test "Codex spinner before and after probe, hooks take priority, exit clears state" {
+    var s = PaneState{};
+    _ = s.applyTitle("⠙ Working");
+    _ = s.setForeground("codex", "/src");
+    try testing.expectEqual(Agent.codex, s.agent);
+    _ = s.applyTitle("Codex");
+    _ = s.applyTitle("⠙ Working");
+    try testing.expectEqual(Agent.codex, s.agent);
+    try testing.expectEqualStrings("Codex", s.agentLabel("⠙ Working"));
+    _ = s.setTask("fix tests");
+    _ = s.applyAgentHook(.codex, "blocked", "approval", 0);
+    try testing.expect(!s.applyTitle("⠙ Working"));
+    try testing.expectEqual(Status.blocked, s.status);
+    try testing.expectEqualStrings("fix tests", s.agentLabel("⠙ Working"));
+    _ = s.setForeground("zsh", "/src");
+    try testing.expectEqual(Agent.none, s.agent);
+    try testing.expect(!s.from_hook);
+    try testing.expectEqual(@as(usize, 0), s.task_len);
 }
 
 test "Antigravity's state, and its end when agy leaves the foreground" {

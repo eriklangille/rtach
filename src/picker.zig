@@ -486,6 +486,7 @@ fn paneLabel(arena: std.mem.Allocator, home: []const u8, title: ?[]const u8, obj
     const o = obj orelse return fallback;
     if (has_agent) {
         const task = field(o, "task") orelse "";
+        if (std.mem.eql(u8, field(o, "agent") orelse "", "codex")) return if (task.len > 0) task else "Codex";
         const agent_fallback = if (task.len > 0) task else "Claude";
         const agent_title = field(o, "title") orelse return agent_fallback;
         const view = std.unicode.Utf8View.init(agent_title) catch return agent_fallback;

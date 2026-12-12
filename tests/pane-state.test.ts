@@ -67,6 +67,102 @@ describe("pane state", () => {
     expect(s.agent).toBe("none");
   });
 
+  test("shared Codex daemon routes by title across panes, switches and ambiguous IDs", async () => {
+    // A foreground TUI that changes its OSC title on each line of input.
+    const compiled = spawnSync(["cc", "-x", "c", "-o", join(home, "codex"), "-"], {
+      stdin: Buffer.from(String.raw`#include <stdio.h>
+        int main(void) {
+          char id[64];
+          while (scanf("%36s", id) == 1) {
+            printf("\033]0;%.29s... | Same title | Same project\007", id);
+            fflush(stdout);
+          }
+        }`),
+    });
+    expect(compiled.exitCode).toBe(0);
+    const a = "01234567-89ab-7cde-8123-123456789abc";
+    const b = "01234567-89ab-7cde-8123-678901234567";
+    const c = "01234567-89ab-7cde-8123-abcdef123456";
+    const first = sock;
+    const left = await start();
+    left.stdin.write(`~/codex\n${a}\n`);
+    expect((await waitForState(s => s.fg === "codex" && s.title.startsWith(a.slice(0, 29)))).fg).toBe("codex");
+    sock = first.replace("5E55", "6E55");
+    const right = await start();
+    right.stdin.write(`~/codex\n${b}\n`);
+    expect((await waitForState(s => s.fg === "codex" && s.title.startsWith(b.slice(0, 29)))).fg).toBe("codex");
+    writeFileSync(join(home, ".clauntty/active"), sock + ".cmd\n");
+    const hook = (session_id: string, action: string, extra = {}, pipe = "") => {
+      const r = spawnSync([join(home, ".clauntty/bin/clauntty"), "agent-state", "--agent", "codex", action], {
+        env: { ...env(), RTACH_CMD_PIPE: pipe }, stdin: Buffer.from(JSON.stringify({ session_id, ...extra })),
+      });
+      expect(r.exitCode).toBe(0);
+    };
+    const other = () => JSON.parse(readFileSync(first + ".state", "utf8"));
+    hook(a, "working", { prompt: "left; task" });
+    hook(b, "working", { prompt: "right task" });
+    expect((await waitForState(s => s.task === "right task")).task).toBe("right task");
+    expect(other().task).toBe("left; task");
+    hook(b, "blocked", {}, first + ".cmd");
+    expect((await waitForState(s => s.state === "blocked")).note).toBe("Codex needs approval");
+    hook(b, "unblock", { tool_response: "x".repeat(90000) });
+    expect((await waitForState(s => s.state === "working")).state).toBe("working");
+    right.stdin.write(c + "\n");
+    expect((await waitForState(s => s.title.startsWith(c.slice(0, 29)))).task).toBeUndefined();
+    hook(b, "done");
+    await Bun.sleep(100);
+    expect(readState().state).toBe("idle");
+    hook(c, "working", { prompt: "new task" });
+    expect((await waitForState(s => s.task === "new task")).state).toBe("working");
+    right.stdin.write(a + "\n");
+    expect((await waitForState(s => s.title.startsWith(a.slice(0, 29)))).state).toBe("idle");
+    hook(a, "done");
+    await Bun.sleep(150);
+    expect(other().state).toBe("working");
+    expect(readState().state).toBe("idle");
+    right.stdin.write(c + "\n");
+    await waitForState(s => s.title.startsWith(c.slice(0, 29)));
+    hook(c, "done");
+    expect((await waitForState(s => s.state === "done")).done_at).toBeGreaterThan(0);
+    expect(other().state).toBe("working");
+  }, 20000);
+
+  test("Codex reports approvals and finishes to the app, but not interruptions", async () => {
+    const fifo = join(home, "app.cmd");
+    spawnSync(["mkfifo", fifo]);
+    writeFileSync(join(home, ".clauntty/active"), fifo + "\n");
+    const log = join(home, "app.log");
+    const reader = spawn(["sh", "-c", `exec 3<> "${fifo}"; exec cat <&3 > "${log}"`]);
+    try {
+      await start();
+      await waitForState(s => !!s.fg);
+      const hook = async (action: string, state: string, input = {}) => {
+        const result = spawnSync([join(home, ".clauntty/bin/clauntty"), "agent-state", "--agent", "codex", action], {
+          env: { ...env(), RTACH_CMD_PIPE: sock + ".cmd" }, stdin: Buffer.from(JSON.stringify(input)),
+        });
+        expect(result.exitCode).toBe(0);
+        const pane = await waitForState(s => s.state === state);
+        expect(pane.state).toBe(state);
+        expect(pane.agent).toBe(state === "none" ? "none" : "codex");
+        return pane;
+      };
+      await hook("idle", "idle");
+      const working = await hook("working", "working", { prompt: "fix tests\nplease", session_id: id });
+      expect(working.task).toBe("fix tests");
+      expect(working.agent_session).toBeUndefined();
+      await hook("blocked", "blocked");
+      await hook("unblock", "working");
+      expect((await hook("done", "done")).done_at).toBeGreaterThan(0);
+      await hook("working", "working");
+      await hook("idle", "idle");
+      await hook("end", "none");
+      const pushes = readFileSync(log, "utf8").split("\n").filter(line => line.startsWith("push;"));
+      expect(pushes).toEqual([`push;${id};blocked;fix tests;Codex needs approval`, `push;${id};done;fix tests;Finished`]);
+    } finally {
+      reader.kill();
+    }
+  }, 15000);
+
   test("agent-state hooks set the state, and the app hears about it", async () => {
     // Stand in for the app: the active pointer names a pipe we read
     const appFifo = join(home, "app.cmd");
