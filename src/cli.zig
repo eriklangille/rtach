@@ -395,6 +395,9 @@ fn show(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
     const inbox_dir: ?[]const u8 = if (sys.getenv("HOME")) |home| inbox.dirPath(home, &inbox_buf) else null;
     const now_ms: i64 = @intCast(@divFloor(sys.realtimeNs(), std.time.ns_per_ms));
     if (inbox_dir) |dir| inbox.prune(io, dir, now_ms);
+    var copies_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const copies_dir: ?[]const u8 = if (sys.getenv("HOME")) |home| inbox.copiesPath(home, &copies_buf) else null;
+    if (copies_dir) |dir| inbox.pruneCopies(io, dir, now_ms);
 
     // The pane that sent it, so the app shows it in that pane's window
     var pane_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -409,17 +412,22 @@ fn show(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
     for (paths.items, 0..) |path, i| {
         var id_buf: [64]u8 = undefined;
         const id = inbox.makeId(&id_buf, now_ms, std.c.getpid(), i);
+        // The app reads a copy: over SSH it may not be allowed to read the file itself
+        // (a Mac's ~/Desktop). Without one (a sandbox that can't write it) it tries the
+        // file.
+        var copy_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sent = if (copies_dir) |dir| inbox.copy(io, dir, id, path, &copy_buf) catch path else path;
         const in_inbox = if (inbox_dir) |dir| blk: {
-            inbox.add(io, dir, id, path, pane) catch break :blk false;
+            inbox.add(io, dir, id, sent, pane) catch break :blk false;
             break :blk true;
         } else false;
         if (in_inbox) queued += 1;
         // Without an entry (a sandbox may not let us write one) the app has nothing to
         // delete, so the plain path will do, unless there's a pane to name
         const value = if (in_inbox or pane.len > 0)
-            std.fmt.allocPrint(allocator, "{s};{s};{s}", .{ id, pane, path })
+            std.fmt.allocPrint(allocator, "{s};{s};{s}", .{ id, pane, sent })
         else
-            allocator.dupe(u8, path);
+            allocator.dupe(u8, sent);
         lines.append(allocator, .{ "image", value catch return fail("out of memory", .{}) }) catch return fail("out of memory", .{});
     }
 

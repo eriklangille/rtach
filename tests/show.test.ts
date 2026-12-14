@@ -7,8 +7,10 @@ import { RTACH_BIN, cleanupAll, trackProcess, waitForOutput } from "./helpers";
 /**
  * `clauntty show` (src/cli.zig), and `tab`, `forward` and `open`, which go the same way
  *
- * Each image gets an inbox entry (~/.clauntty/inbox/<id>: its path, then the pane that
- * sent it) and an `image;<id>;<pane>;<path>` command. The command goes to the session
+ * Each image is copied to ~/.clauntty/shown/<id>/<name> (the app reads it over SSH,
+ * which may not be allowed to read the original: a Mac's ~/Desktop) and gets an inbox
+ * entry (~/.clauntty/inbox/<id>: the copy's path, then the pane that sent it) and an
+ * `image;<id>;<pane>;<copy>` command. The command goes to the session
  * the app shows (the active pointer), so the app hears about it even when the sending
  * pane is off screen, else to this session's pipe. A stand-in app pipe records it.
  */
@@ -70,6 +72,9 @@ describe("clauntty show", () => {
     return got;
   }
 
+  /** Pattern for the copy `show` sends of a file in HOME named `name` */
+  const copy = (name: string) => `${home}/\\.clauntty/shown/\\d+-\\d+-\\d+/${name.replace(".", "\\.")}`;
+
   function inbox(): string[] {
     const dir = join(home, ".clauntty/inbox");
     return readdirSync(dir).filter((f) => !f.startsWith(".")).map((f) => readFileSync(join(dir, f), "utf8"));
@@ -89,8 +94,8 @@ describe("clauntty show", () => {
     await waitForOutput(client, "Sent 1 image to Clauntty", 3000);
 
     const [line] = await lines(log, 1);
-    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${image}$`));
-    expect(inbox()).toEqual([`${image}\n${id}`]);
+    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${copy("shot.png")}$`));
+    expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}\n${id}$`))]);
   });
 
   test("outside rtach: no pane", async () => {
@@ -99,7 +104,34 @@ describe("clauntty show", () => {
     expect(r.stdout.toString()).toContain("Sent 1 image to Clauntty");
 
     const [line] = await lines(log, 1);
-    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;;${image}$`));
+    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;;${copy("shot.png")}$`));
+    expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}$`))]);
+  });
+
+  test("sends a copy: the file as it was sent, where SSH can read it; old copies go", async () => {
+    const log = await app();
+    const stale = join(home, ".clauntty/shown/1750000000000-1-0");
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, "old.png"), "old");
+    const named = join(home, "Q3 it's.png");
+    writeFileSync(named, "as sent");
+    const r = spawnSync([clauntty(), "show", named], { env: env() });
+    expect(r.exitCode).toBe(0);
+    writeFileSync(named, "changed after");
+
+    const [line] = await lines(log, 1);
+    const sent = line.split(";").slice(3).join(";");
+    expect(sent).toMatch(new RegExp(`^${copy("Q3 it's.png")}$`));
+    expect(readFileSync(sent, "utf8")).toBe("as sent");
+    expect(existsSync(stale)).toBe(false);
+  });
+
+  test("nowhere to copy it: the file itself", async () => {
+    const log = await app();
+    writeFileSync(join(home, ".clauntty/shown"), "not a directory");
+    const r = spawnSync([clauntty(), "show", image], { env: env() });
+    expect(r.exitCode).toBe(0);
+    expect(await lines(log, 1)).toEqual([expect.stringMatching(new RegExp(`^image;\\d+-\\d+-0;;${image}$`))]);
     expect(inbox()).toEqual([image]);
   });
 
@@ -111,7 +143,7 @@ describe("clauntty show", () => {
     const client = await session();
     client.stdin.write(`${clauntty()} show ${image}\n`);
     await waitForOutput(client, "Sent 1 image to Clauntty", 3000);
-    expect(inbox()).toEqual([`${image}\n${id}`]);
+    expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}\n${id}$`))]);
   });
 
   test("tab, forward and open go to the session the app shows too; tab says which pane", async () => {
@@ -145,7 +177,7 @@ describe("clauntty show", () => {
     const r = spawnSync([clauntty(), "show", video], { env: env() });
     expect(r.exitCode).toBe(0);
     const [line] = await lines(log, 1);
-    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;;${video}$`));
+    expect(line).toMatch(new RegExp(`^image;\\d+-\\d+-0;;${copy("demo.mov")}$`));
 
     const webm = join(home, "clip.webm");
     writeFileSync(webm, "");
@@ -184,9 +216,9 @@ describe("clauntty show", () => {
       run(["show", image], { CODEX_THREAD_ID: thread });
       run(["tab", "8000"], { CODEX_THREAD_ID: thread });
       const got = await lines(log, 2);
-      expect(got.find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${image}$`));
+      expect(got.find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${copy("shot.png")}$`));
       expect(got).toContain(`open;8000;${id}`);
-      expect(inbox()).toEqual([`${image}\n${id}`]);
+      expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}\n${id}$`))]);
     }, 15000);
 
     test("its first client's session: not used for another thread", async () => {
@@ -194,7 +226,7 @@ describe("clauntty show", () => {
       await codexPane(thread);
       const first = { RTACH_SESSION_ID: id, RTACH_CMD_PIPE: `${sock}.cmd` };
       run(["show", image], { ...first, CODEX_THREAD_ID: other });
-      expect(inbox()).toEqual([image]);
+      expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}$`))]);
       // A stale session gives way to the thread's
       run(["tab", "8000"], { RTACH_SESSION_ID: "gone", RTACH_CMD_PIPE: join(home, "gone.cmd"), CODEX_THREAD_ID: thread });
       expect((await lines(log, 2)).at(-1)).toBe(`open;8000;${id}`);
@@ -205,7 +237,7 @@ describe("clauntty show", () => {
       writeFileSync(join(home, ".clauntty/inbox"), "not a directory");
       await codexPane(thread);
       run(["show", image], { CODEX_THREAD_ID: thread });
-      expect((await lines(log, 1)).find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${image}$`));
+      expect((await lines(log, 1)).find((l) => l.startsWith("image;"))).toMatch(new RegExp(`^image;\\d+-\\d+-0;${id};${copy("shot.png")}$`));
     }, 15000);
 
     test("a pane it opens is not its own", async () => {
@@ -220,6 +252,6 @@ describe("clauntty show", () => {
   test("nowhere to send it: queued in the inbox", () => {
     const r = spawnSync([clauntty(), "show", image], { env: env() });
     expect(r.stdout.toString()).toContain("Queued 1 image");
-    expect(inbox()).toEqual([image]);
+    expect(inbox()).toEqual([expect.stringMatching(new RegExp(`^${copy("shot.png")}$`))]);
   });
 });

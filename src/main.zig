@@ -243,7 +243,11 @@ pub const Protocol = @import("protocol.zig");
 ///          thread ($CODEX_THREAD_ID); a shared daemon's commands named none, so images
 ///          went to the session the app had open. `show` names the pane without an inbox
 ///          entry too (Codex's sandbox may not let it write one).
-pub const version = "2.43.1";
+/// 2.44.0 - `clauntty show` sends a copy of the file (~/.clauntty/shown/<id>/, a clone on
+///          a Mac), which the app reads over SSH: a login over SSH can't read a Mac's
+///          ~/Desktop, ~/Documents or ~/Downloads, so a video on the Desktop came up
+///          "File not found or empty". The app deletes the copy with the inbox entry.
+pub const version = "2.44.0";
 
 /// `-a`'s exit code when the session doesn't exist (it ended)
 pub const no_session_exit: u8 = 3;
