@@ -415,6 +415,10 @@ pub const Master = struct {
     active_client: ?*ClientConn = null,
     /// Client whose size the PTY has: the one in use (see pickSizeClient)
     size_client: ?*ClientConn = null,
+    /// Client whose terminal answers the program's queries, and when it last did
+    /// (see takeAnswer)
+    answering_client: ?*ClientConn = null,
+    answered_ns: i128 = 0,
 
     // Event loop
     loop: xev.Loop,
@@ -1718,6 +1722,27 @@ pub const Master = struct {
         return best;
     }
 
+    /// A client answering the program's query is listened to for a second after it
+    /// last answered, while it's getting output
+    const answer_hold_ns: i128 = std.time.ns_per_s;
+
+    /// Whether a client's answers to the program's queries go to the program. Every
+    /// client getting output gets the query, and its terminal answers it: the program
+    /// read one answer and the rest was typed at the prompt after it exited (agy left
+    /// "^[[25;3R" there with the laptop and the phone both showing it). The client
+    /// that answered last keeps answering; another takes over once that one has been
+    /// quiet for `answer_hold_ns`, or paused or left, so a query is never unanswered.
+    fn takeAnswer(self: *Master, client: *ClientConn) bool {
+        const now = self.nowNs();
+        if (self.answering_client) |current| {
+            const answers = current.attached and !current.paused and !current.pending_remove;
+            if (current != client and answers and now - self.answered_ns < answer_hold_ns) return false;
+        }
+        self.answering_client = client;
+        self.answered_ns = now;
+        return true;
+    }
+
     /// Give the PTY the size of the client in use. With none (e.g. the only client
     /// paused in the background), the size stays as it is.
     fn updateSizeClient(self: *Master) void {
@@ -2247,7 +2272,11 @@ pub const Master = struct {
                         self.updateActiveClient();
                         if (self.size_client != client) self.updateSizeClient();
                     }
-                    self.writePty(payload);
+                    if (@import("query_filter.zig").onlyAnswers(payload) and !self.takeAnswer(client)) {
+                        log.debug("client {} answer dropped: client {} answers", .{ client.fd, self.answering_client.?.fd });
+                    } else {
+                        self.writePty(payload);
+                    }
                 }
             },
             .winch => {
@@ -2804,6 +2833,7 @@ pub const Master = struct {
             self.active_client = null;
         }
         if (self.size_client == client) self.size_client = null;
+        if (self.answering_client == client) self.answering_client = null;
         client.attached = false;
         self.clearDevicePointer(client);
         sys.close(client.fd);

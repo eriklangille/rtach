@@ -266,6 +266,16 @@ pub const QueryFilter = struct {
 /// each redraw handed its size back and forth, every answer taking it. Anything else,
 /// including keys, mouse reports or a sequence cut short, counts.
 pub fn onlyReplies(input: []const u8) bool {
+    return onlyRepliesFocus(input, true);
+}
+
+/// Whether `input` is only answers to queries: `onlyReplies` without focus in/out,
+/// which is the device's own news rather than an answer every terminal sends
+pub fn onlyAnswers(input: []const u8) bool {
+    return onlyRepliesFocus(input, false);
+}
+
+fn onlyRepliesFocus(input: []const u8, focus: bool) bool {
     const ESC = 0x1b;
     if (input.len == 0) return false;
     var i: usize = 0;
@@ -285,7 +295,7 @@ pub fn onlyReplies(input: []const u8) bool {
                     'y' => std.mem.indexOfScalar(u8, params, '$') != null, // DECRPM
                     'u' => prefix == '?', // kitty keyboard flags
                     't' => prefix == 0 and params.len > 0, // window reports
-                    'I', 'O' => params.len == 0, // focus in/out
+                    'I', 'O' => focus and params.len == 0, // focus in/out
                     else => false,
                 };
                 if (!reply) return false;
@@ -318,6 +328,14 @@ test "terminal replies don't count as using the pane" {
     try testing.expect(onlyReplies("\x1b[I"));
     try testing.expect(onlyReplies("\x1b[O\x1b]11;rgb:2828/2c2c/3434\x07"));
     try testing.expect(onlyReplies("\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1bP>|ghostty 1.2\x1b\\"));
+}
+
+test "answers leave out focus in/out" {
+    try testing.expect(onlyAnswers("\x1b[12;5R"));
+    try testing.expect(onlyAnswers("\x1b[?62;22c\x1b]11;rgb:2828/2c2c/3434\x07"));
+    try testing.expect(!onlyAnswers("\x1b[I"));
+    try testing.expect(!onlyAnswers("\x1b[12;5R\x1b[O"));
+    try testing.expect(!onlyAnswers("x"));
 }
 
 test "keys, mouse and text count as using the pane" {

@@ -247,7 +247,10 @@ pub const Protocol = @import("protocol.zig");
 ///          a Mac), which the app reads over SSH: a login over SSH can't read a Mac's
 ///          ~/Desktop, ~/Documents or ~/Downloads, so a video on the Desktop came up
 ///          "File not found or empty". The app deletes the copy with the inbox entry.
-pub const version = "2.44.0";
+/// 2.44.1 - Only one client's answers to the program's queries reach it (`takeAnswer`):
+///          every client showing the pane answered, the program read one answer, and
+///          the rest was typed at the prompt after it exited ("^[[25;3R" after agy).
+pub const version = "2.44.1";
 
 /// `-a`'s exit code when the session doesn't exist (it ended)
 pub const no_session_exit: u8 = 3;
